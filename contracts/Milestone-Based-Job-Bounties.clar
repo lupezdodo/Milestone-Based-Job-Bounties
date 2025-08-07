@@ -216,3 +216,112 @@
 (define-read-only (get-milestone-counter)
   (var-get milestone-counter)
 )
+
+(define-map user-reputation
+  { user: principal }
+  {
+    total-jobs: uint,
+    completed-jobs: uint,
+    total-milestones: uint,
+    approved-milestones: uint,
+    total-earnings: uint,
+    total-payments: uint,
+    join-date: uint
+  }
+)
+
+(define-public (update-reputation-on-job-completion (job-id uint))
+  (let (
+    (job (unwrap! (map-get? jobs { job-id: job-id }) ERR_NOT_FOUND))
+    (employer (get employer job))
+    (contractor (unwrap! (get contractor job) ERR_INVALID_STATE))
+    (job-amount (get total-amount job))
+  )
+    (asserts! (is-eq (get status job) "completed") ERR_INVALID_STATE)
+    
+    (let (
+      (employer-rep (default-to 
+        { total-jobs: u0, completed-jobs: u0, total-milestones: u0, 
+          approved-milestones: u0, total-earnings: u0, total-payments: u0, 
+          join-date: stacks-block-height }
+        (map-get? user-reputation { user: employer })))
+      (contractor-rep (default-to 
+        { total-jobs: u0, completed-jobs: u0, total-milestones: u0, 
+          approved-milestones: u0, total-earnings: u0, total-payments: u0, 
+          join-date: stacks-block-height }
+        (map-get? user-reputation { user: contractor })))
+    )
+      (map-set user-reputation { user: employer }
+        (merge employer-rep {
+          total-jobs: (+ (get total-jobs employer-rep) u1),
+          completed-jobs: (+ (get completed-jobs employer-rep) u1),
+          total-payments: (+ (get total-payments employer-rep) job-amount)
+        }))
+      
+      (map-set user-reputation { user: contractor }
+        (merge contractor-rep {
+          total-jobs: (+ (get total-jobs contractor-rep) u1),
+          completed-jobs: (+ (get completed-jobs contractor-rep) u1),
+          total-earnings: (+ (get total-earnings contractor-rep) job-amount)
+        }))
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (update-milestone-reputation (milestone-id uint))
+  (let (
+    (milestone (unwrap! (map-get? milestones { milestone-id: milestone-id }) ERR_NOT_FOUND))
+    (job (unwrap! (map-get? jobs { job-id: (get job-id milestone) }) ERR_NOT_FOUND))
+    (contractor (unwrap! (get contractor job) ERR_INVALID_STATE))
+  )
+    (asserts! (is-eq (get status milestone) "approved") ERR_INVALID_STATE)
+    
+    (let (
+      (contractor-rep (default-to 
+        { total-jobs: u0, completed-jobs: u0, total-milestones: u0, 
+          approved-milestones: u0, total-earnings: u0, total-payments: u0, 
+          join-date: stacks-block-height }
+        (map-get? user-reputation { user: contractor })))
+    )
+      (map-set user-reputation { user: contractor }
+        (merge contractor-rep {
+          total-milestones: (+ (get total-milestones contractor-rep) u1),
+          approved-milestones: (+ (get approved-milestones contractor-rep) u1)
+        }))
+    )
+    
+    (ok true)
+  )
+)
+
+(define-read-only (get-user-reputation (user principal))
+  (map-get? user-reputation { user: user })
+)
+
+(define-read-only (calculate-completion-rate (user principal))
+  (let (
+    (rep (map-get? user-reputation { user: user }))
+  )
+    (match rep
+      reputation
+        (if (> (get total-jobs reputation) u0)
+          (ok (/ (* (get completed-jobs reputation) u100) (get total-jobs reputation)))
+          (ok u0))
+      (ok u0))
+  )
+)
+
+(define-read-only (calculate-milestone-success-rate (user principal))
+  (let (
+    (rep (map-get? user-reputation { user: user }))
+  )
+    (match rep
+      reputation
+        (if (> (get total-milestones reputation) u0)
+          (ok (/ (* (get approved-milestones reputation) u100) (get total-milestones reputation)))
+          (ok u0))
+      (ok u0))
+  )
+)
