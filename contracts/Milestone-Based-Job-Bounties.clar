@@ -5,6 +5,10 @@
 (define-constant ERR_INSUFFICIENT_FUNDS (err u1004))
 (define-constant ERR_ALREADY_EXISTS (err u1005))
 
+(define-constant ERR_REVIEW_EXISTS (err u1006))
+(define-constant ERR_CANNOT_REVIEW_SELF (err u1007))
+(define-constant ERR_JOB_NOT_COMPLETED (err u1008))
+
 (define-data-var job-counter uint u0)
 (define-data-var milestone-counter uint u0)
 
@@ -321,6 +325,86 @@
       reputation
         (if (> (get total-milestones reputation) u0)
           (ok (/ (* (get approved-milestones reputation) u100) (get total-milestones reputation)))
+          (ok u0))
+      (ok u0))
+  )
+)
+
+
+(define-map job-reviews
+  { job-id: uint, reviewer: principal, reviewee: principal }
+  {
+    rating: uint,
+    review-text: (string-ascii 300),
+    created-at: uint
+  }
+)
+
+(define-map user-rating-summary
+  { user: principal }
+  {
+    total-ratings: uint,
+    rating-sum: uint,
+    review-count: uint
+  }
+)
+
+(define-public (submit-job-review (job-id uint) (reviewee principal) (rating uint) (review-text (string-ascii 300)))
+  (let (
+    (job (unwrap! (map-get? jobs { job-id: job-id }) ERR_NOT_FOUND))
+    (employer (get employer job))
+    (contractor (unwrap! (get contractor job) ERR_INVALID_STATE))
+  )
+    (asserts! (is-eq (get status job) "completed") ERR_JOB_NOT_COMPLETED)
+    (asserts! (<= rating u5) ERR_INVALID_STATE)
+    (asserts! (> rating u0) ERR_INVALID_STATE)
+    (asserts! (not (is-eq tx-sender reviewee)) ERR_CANNOT_REVIEW_SELF)
+    (asserts! (or (and (is-eq tx-sender employer) (is-eq reviewee contractor))
+                  (and (is-eq tx-sender contractor) (is-eq reviewee employer))) ERR_UNAUTHORIZED)
+    (asserts! (is-none (map-get? job-reviews { job-id: job-id, reviewer: tx-sender, reviewee: reviewee })) ERR_REVIEW_EXISTS)
+    
+    (map-set job-reviews
+      { job-id: job-id, reviewer: tx-sender, reviewee: reviewee }
+      {
+        rating: rating,
+        review-text: review-text,
+        created-at: stacks-block-height
+      }
+    )
+    
+    (let (
+      (current-summary (default-to { total-ratings: u0, rating-sum: u0, review-count: u0 }
+                                   (map-get? user-rating-summary { user: reviewee })))
+    )
+      (map-set user-rating-summary { user: reviewee }
+        {
+          total-ratings: (+ (get total-ratings current-summary) u1),
+          rating-sum: (+ (get rating-sum current-summary) rating),
+          review-count: (+ (get review-count current-summary) u1)
+        }
+      )
+    )
+    
+    (ok true)
+  )
+)
+
+(define-read-only (get-job-review (job-id uint) (reviewer principal) (reviewee principal))
+  (map-get? job-reviews { job-id: job-id, reviewer: reviewer, reviewee: reviewee })
+)
+
+(define-read-only (get-user-rating-summary (user principal))
+  (map-get? user-rating-summary { user: user })
+)
+
+(define-read-only (calculate-average-rating (user principal))
+  (let (
+    (summary (map-get? user-rating-summary { user: user }))
+  )
+    (match summary
+      data
+        (if (> (get total-ratings data) u0)
+          (ok (/ (get rating-sum data) (get total-ratings data)))
           (ok u0))
       (ok u0))
   )
