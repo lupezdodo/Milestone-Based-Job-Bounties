@@ -9,6 +9,16 @@
 (define-constant ERR_CANNOT_REVIEW_SELF (err u1007))
 (define-constant ERR_JOB_NOT_COMPLETED (err u1008))
 
+(define-constant ERR_DISPUTE_EXISTS (err u1009))
+(define-constant ERR_NOT_ARBITRATOR (err u1010))
+(define-constant ERR_INVALID_VOTE (err u1011))
+(define-constant ERR_DISPUTE_NOT_FOUND (err u1012))
+(define-constant ERR_ALREADY_VOTED (err u1013))
+(define-constant ERR_INSUFFICIENT_STAKE (err u1014))
+
+(define-constant ARBITRATOR_STAKE u1000000)
+(define-constant VOTES_REQUIRED u3)
+
 (define-data-var job-counter uint u0)
 (define-data-var milestone-counter uint u0)
 
@@ -408,4 +418,121 @@
           (ok u0))
       (ok u0))
   )
+)
+
+
+(define-map milestone-disputes
+  { dispute-id: uint }
+  {
+    milestone-id: uint,
+    raised-by: principal,
+    reason: (string-ascii 300),
+    votes-approve: uint,
+    votes-reject: uint,
+    status: (string-ascii 20),
+    created-at: uint
+  }
+)
+
+(define-map dispute-votes
+  { dispute-id: uint, arbitrator: principal }
+  { vote: bool, voted-at: uint }
+)
+
+(define-map registered-arbitrators
+  { arbitrator: principal }
+  { stake: uint, cases-resolved: uint, reputation: uint }
+)
+
+(define-data-var dispute-counter uint u0)
+
+(define-public (register-as-arbitrator)
+  (let (
+    (existing (map-get? registered-arbitrators { arbitrator: tx-sender }))
+  )
+    (asserts! (is-none existing) ERR_ALREADY_EXISTS)
+    (asserts! (>= (stx-get-balance tx-sender) ARBITRATOR_STAKE) ERR_INSUFFICIENT_STAKE)
+    (try! (stx-transfer? ARBITRATOR_STAKE tx-sender (as-contract tx-sender)))
+    (map-set registered-arbitrators { arbitrator: tx-sender }
+      { stake: ARBITRATOR_STAKE, cases-resolved: u0, reputation: u100 })
+    (ok true)
+  )
+)
+
+(define-public (raise-dispute (milestone-id uint) (reason (string-ascii 300)))
+  (let (
+    (milestone (unwrap! (map-get? milestones { milestone-id: milestone-id }) ERR_NOT_FOUND))
+    (job (unwrap! (map-get? jobs { job-id: (get job-id milestone) }) ERR_NOT_FOUND))
+    (dispute-id (+ (var-get dispute-counter) u1))
+  )
+    (asserts! (or (is-eq tx-sender (get employer job))
+                  (is-eq tx-sender (unwrap! (get contractor job) ERR_UNAUTHORIZED))) ERR_UNAUTHORIZED)
+    (asserts! (is-eq (get status milestone) "submitted") ERR_INVALID_STATE)
+    (map-set milestone-disputes { dispute-id: dispute-id }
+      {
+        milestone-id: milestone-id,
+        raised-by: tx-sender,
+        reason: reason,
+        votes-approve: u0,
+        votes-reject: u0,
+        status: "active",
+        created-at: stacks-block-height
+      })
+    (var-set dispute-counter dispute-id)
+    (ok dispute-id)
+  )
+)
+
+(define-public (vote-on-dispute (dispute-id uint) (approve bool))
+  (let (
+    (dispute (unwrap! (map-get? milestone-disputes { dispute-id: dispute-id }) ERR_DISPUTE_NOT_FOUND))
+    (arbitrator-data (unwrap! (map-get? registered-arbitrators { arbitrator: tx-sender }) ERR_NOT_ARBITRATOR))
+  )
+    (asserts! (is-eq (get status dispute) "active") ERR_INVALID_STATE)
+    (asserts! (is-none (map-get? dispute-votes { dispute-id: dispute-id, arbitrator: tx-sender })) ERR_ALREADY_VOTED)
+    (map-set dispute-votes { dispute-id: dispute-id, arbitrator: tx-sender }
+      { vote: approve, voted-at: stacks-block-height })
+    (map-set milestone-disputes { dispute-id: dispute-id }
+      (merge dispute {
+        votes-approve: (if approve (+ (get votes-approve dispute) u1) (get votes-approve dispute)),
+        votes-reject: (if approve (get votes-reject dispute) (+ (get votes-reject dispute) u1))
+      }))
+    (ok true)
+  )
+)
+
+(define-public (resolve-dispute (dispute-id uint))
+  (let (
+    (dispute (unwrap! (map-get? milestone-disputes { dispute-id: dispute-id }) ERR_DISPUTE_NOT_FOUND))
+    (milestone (unwrap! (map-get? milestones { milestone-id: (get milestone-id dispute) }) ERR_NOT_FOUND))
+    (total-votes (+ (get votes-approve dispute) (get votes-reject dispute)))
+  )
+    (asserts! (is-eq (get status dispute) "active") ERR_INVALID_STATE)
+    (asserts! (>= total-votes VOTES_REQUIRED) ERR_INVALID_STATE)
+    (if (> (get votes-approve dispute) (get votes-reject dispute))
+      (begin
+        (try! (approve-milestone (get milestone-id dispute)))
+        (map-set milestone-disputes { dispute-id: dispute-id }
+          (merge dispute { status: "resolved-approved" }))
+        (ok true))
+      (begin
+        (map-set milestones { milestone-id: (get milestone-id dispute) }
+          (merge milestone { status: "rejected" }))
+        (map-set milestone-disputes { dispute-id: dispute-id }
+          (merge dispute { status: "resolved-rejected" }))
+        (ok false))
+    )
+  )
+)
+
+(define-read-only (get-dispute (dispute-id uint))
+  (map-get? milestone-disputes { dispute-id: dispute-id })
+)
+
+(define-read-only (get-arbitrator (arbitrator principal))
+  (map-get? registered-arbitrators { arbitrator: arbitrator })
+)
+
+(define-read-only (get-vote (dispute-id uint) (arbitrator principal))
+  (map-get? dispute-votes { dispute-id: dispute-id, arbitrator: arbitrator })
 )
