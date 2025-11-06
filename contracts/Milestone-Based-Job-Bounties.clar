@@ -19,6 +19,10 @@
 (define-constant ARBITRATOR_STAKE u1000000)
 (define-constant VOTES_REQUIRED u3)
 
+(define-constant ERR_CANNOT_CANCEL (err u1015))
+(define-constant ERR_ALREADY_CANCELLED (err u1016))
+
+
 (define-data-var job-counter uint u0)
 (define-data-var milestone-counter uint u0)
 
@@ -535,4 +539,64 @@
 
 (define-read-only (get-vote (dispute-id uint) (arbitrator principal))
   (map-get? dispute-votes { dispute-id: dispute-id, arbitrator: arbitrator })
+)
+
+(define-map job-cancellations
+  { job-id: uint }
+  {
+    cancelled-by: principal,
+    reason: (string-ascii 300),
+    employer-refund: uint,
+    contractor-compensation: uint,
+    cancelled-at: uint
+  }
+)
+
+(define-public (cancel-job (job-id uint) (reason (string-ascii 300)))
+  (let (
+    (job (unwrap! (map-get? jobs { job-id: job-id }) ERR_NOT_FOUND))
+    (contractor (unwrap! (get contractor job) ERR_INVALID_STATE))
+    (job-fund (unwrap! (map-get? job-funds { job-id: job-id }) ERR_NOT_FOUND))
+    (remaining-funds (get amount job-fund))
+    (cancellation-fee (/ remaining-funds u20))
+    (employer-refund (- remaining-funds cancellation-fee))
+  )
+    (asserts! (is-eq tx-sender (get employer job)) ERR_UNAUTHORIZED)
+    (asserts! (is-eq (get status job) "in-progress") ERR_CANNOT_CANCEL)
+    (asserts! (is-none (map-get? job-cancellations { job-id: job-id })) ERR_ALREADY_CANCELLED)
+    (asserts! (> remaining-funds u0) ERR_INSUFFICIENT_FUNDS)
+    (try! (as-contract (stx-transfer? employer-refund tx-sender (get employer job))))
+    (try! (as-contract (stx-transfer? cancellation-fee tx-sender contractor)))
+    (map-set jobs { job-id: job-id } (merge job { status: "cancelled" }))
+    (map-set job-funds { job-id: job-id } { amount: u0 })
+    (map-set job-cancellations { job-id: job-id }
+      {
+        cancelled-by: tx-sender,
+        reason: reason,
+        employer-refund: employer-refund,
+        contractor-compensation: cancellation-fee,
+        cancelled-at: stacks-block-height
+      })
+    (ok { refund: employer-refund, compensation: cancellation-fee })
+  )
+)
+
+(define-read-only (get-cancellation-details (job-id uint))
+  (map-get? job-cancellations { job-id: job-id })
+)
+
+(define-read-only (calculate-cancellation-refunds (job-id uint))
+  (let (
+    (job-fund (map-get? job-funds { job-id: job-id }))
+  )
+    (match job-fund
+      fund
+        (let (
+          (remaining (get amount fund))
+          (fee (/ remaining u20))
+          (refund (- remaining fee))
+        )
+          (ok { employer-refund: refund, contractor-compensation: fee }))
+      ERR_NOT_FOUND)
+  )
 )
